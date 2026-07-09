@@ -1,0 +1,430 @@
+---
+title: "Dialogue Usefulness Prediction"
+author: "Abhay Ramachandra"
+date: "2025-06-07"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Loading the necessary libraries
+
+```{r}
+library(readr)
+library(dplyr)
+library(ggplot2)
+library(lubridate)
+library(tidyr)
+library(stringr)
+library(forcats)
+library(tidytext)
+library(textdata)
+library(tidyverse)
+library(stringr)
+library(caret)
+```
+
+####  Loading our training data
+```{r}
+utterances_train <- read.csv("dialogue_utterance_train.csv")
+usefulness_train <- read.csv("dialogue_usefulness_train.csv")
+```
+
+#### Ensuring our Dialogue_ID is character to avoid mismatches
+
+```{r}
+
+utterances_train$Dialogue_ID <- as.character(utterances_train$Dialogue_ID)
+usefulness_train$Dialogue_ID <- as.character(usefulness_train$Dialogue_ID)
+```
+
+#### Performing Feature engineering
+
+```{r}
+features <- utterances_train %>%
+  group_by(Dialogue_ID) %>%
+  summarise(
+    Dialogue_Length = n(),
+    Student_Utterance_Ratio = sum(Interlocutor == "student") / n(),
+    Average_Word_Count = mean(str_count(Utterance_text, "\\w+"), na.rm = TRUE),
+    Question_Count = sum(str_count(Utterance_text, "\\?"), na.rm = TRUE),
+    Time_Span = as.numeric(difftime(max(Timestamp), min(Timestamp), units = "mins"))
+  )
+```
+
+
+#### Sentiment analysis (simple lexicon-based)
+
+```{r}
+positive_words <- c("helpful", "useful", "great", "good", "excellent")
+negative_words <- c("useless", "bad", "poor", "unhelpful")
+features$Sentiment_Score <- utterances_train %>%
+  group_by(Dialogue_ID) %>%
+  summarise(Sentiment_Score = mean(
+    str_count(tolower(Utterance_text), paste(positive_words, collapse = "|")) -
+    str_count(tolower(Utterance_text), paste(negative_words, collapse = "|")),
+    na.rm = TRUE
+  )) %>% pull(Sentiment_Score)
+```
+
+#### Checking for Keyword presence
+
+```{r}
+assignment_keywords <- c("assignment", "data", "code", "analysis", "model")
+features$Keyword_Presence <- utterances_train %>%
+  group_by(Dialogue_ID) %>%
+  summarise(Keyword_Presence = sum(str_detect(tolower(Utterance_text), paste(assignment_keywords, collapse = "|")))) %>%
+  pull(Keyword_Presence)
+```
+
+#### Merging with usefulness scores and Handling missing values
+
+```{r}
+data_train <- left_join(features, usefulness_train, by = "Dialogue_ID")
+
+
+data_train <- data_train %>% mutate_all(~ifelse(is.na(.), mean(., na.rm = TRUE), .))
+```
+
+#### Boxplots for Two Features
+
+We select `Dialogue_Length` and `Question_Count` to visualize differences between low (1–2) and high (4–5) usefulness scores.
+
+```{r}
+# Create groups
+data_train$Usefulness_Group <- ifelse(data_train$Usefulness_score %in% c(1, 2), "Low (1-2)",
+                                      ifelse(data_train$Usefulness_score %in% c(4, 5), "High (4-5)", NA))
+data_train <- data_train %>% filter(!is.na(Usefulness_Group))
+
+# Boxplot for Dialogue_Length
+ggplot(data_train, aes(x = Usefulness_Group, y = Dialogue_Length)) +
+  geom_boxplot() +
+  labs(title = "Dialogue Length by Usefulness Group", x = "Usefulness Score", y = "Dialogue Length")
+
+# Boxplot for Question_Count
+ggplot(data_train, aes(x = Usefulness_Group, y = Question_Count)) +
+  geom_boxplot() +
+  labs(title = "Question Count by Usefulness Group", x = "Usefulness Score", y = "Question Count")
+
+# Statistical significance (t-tests)
+t_test_length <- t.test(Dialogue_Length ~ Usefulness_Group, data = data_train)
+t_test_question <- t.test(Question_Count ~ Usefulness_Group, data = data_train)
+```
+
+We engineered seven features from `dialogue_utterance_train.csv` to predict `Usefulness_score` (1–5), with fewer features (7) than dialogues (228). These include `Dialogue_Length`, `Student_Utterance_Ratio`, `Average_Word_Count`, `Question_Count`, `Sentiment_Score`, `Keyword_Presence`, and `Time_Span`. Boxplots compared `Question_Count` and `Dialogue_Length` for `High (4-5)` vs. `Low (1-2)` (no score 3).
+
+- **Question Count**: Higher median and IQR for `High (4-5)`, with outliers up to 60, suggest more questions correlate with usefulness, likely due to engagement. A t-test p-value < 0.05 would confirm significance.
+- **Dialogue Length**: Similar medians and IQRs, with `High (4-5)` showing more outliers (up to 100), indicating longer dialogues may relate to usefulness, though less distinctly. A t-test p-value ≥ 0.05 would suggest weaker predictive power.
+
+T-tests assess mean differences; `Question_Count`’s separation supports its predictive value, while `Dialogue_Length`’s overlap is less clear. These features aid Models 1 and 2, with `Question_Count` likely key. Limited data (228 dialogues) and imbalance (few low scores) may affect robustness, but the trends justify their use.
+
+
+### We build a linear regression model using all 7 features, as it’s a simple yet effective baseline for numerical prediction. We evaluate it on the validation set using Root Mean Squared Error (RMSE).
+
+#### Loading our validation data
+```{r}
+utterances_val <- read.csv("dialogue_utterance_validation.csv")
+usefulness_val <- read.csv("dialogue_usefulness_validation.csv")
+```
+
+# Feature engineering for validation set
+```{r}
+features_val <- utterances_val %>%
+  group_by(Dialogue_ID) %>%
+  summarise(
+    Dialogue_Length = n(),
+    Student_Utterance_Ratio = sum(Interlocutor == "student") / n(),
+    Average_Word_Count = mean(str_count(Utterance_text, "\\w+"), na.rm = TRUE),
+    Question_Count = sum(str_count(Utterance_text, "\\?"), na.rm = TRUE),
+    Time_Span = as.numeric(difftime(max(Timestamp), min(Timestamp), units = "mins"))
+  )
+
+features_val$Sentiment_Score <- utterances_val %>%
+  group_by(Dialogue_ID) %>%
+  summarise(Sentiment_Score = mean(
+    str_count(tolower(Utterance_text), paste(positive_words, collapse = "|")) -
+    str_count(tolower(Utterance_text), paste(negative_words, collapse = "|")),
+    na.rm = TRUE
+  )) %>% pull(Sentiment_Score)
+
+features_val$Keyword_Presence <- utterances_val %>%
+  group_by(Dialogue_ID) %>%
+  summarise(Keyword_Presence = sum(str_detect(tolower(Utterance_text), paste(assignment_keywords, collapse = "|")))) %>%
+  pull(Keyword_Presence)
+
+data_val <- left_join(features_val, usefulness_val, by = "Dialogue_ID")
+data_val <- data_val %>% mutate_all(~ifelse(is.na(.), mean(., na.rm = TRUE), .))
+```
+
+#### Training our linear regression model
+
+```{r}
+model1 <- lm(Usefulness_score ~ Dialogue_Length + Student_Utterance_Ratio + Average_Word_Count +
+             Question_Count + Sentiment_Score + Keyword_Presence + Time_Span, data = data_train)
+```
+
+#### Predict on validation set
+
+```{r}
+predictions <- predict(model1, newdata = data_val)
+```
+
+#### Calculateing the RMSE
+
+```{r}
+rmse_model1 <- sqrt(mean((predictions - data_val$Usefulness_score)^2))
+cat("Model 1 RMSE:", rmse_model1, "\n")
+```
+
+Model 1 is a linear regression model built using all seven engineered features (`Dialogue_Length`, `Student_Utterance_Ratio`, `Average_Word_Count`, `Question_Count`, `Sentiment_Score`, `Keyword_Presence`, `Time_Span`) to predict `Usefulness_score` (1–5). Trained on 228 dialogues, it assumes linear relationships between features and the target. The model was evaluated on the validation set, yielding an RMSE of 1.000556, indicating the average prediction error. This RMSE suggests moderate accuracy, with errors around 1 unit on the 1–5 scale, likely due to the model’s assumption of linearity, which may not fully capture complex patterns in the data. The limited training size (228 dialogues) and imbalance (few low scores, no threes) may also contribute to this performance, setting a baseline for improvement in Model 2.
+
+To improve Model 1, we try:
+1. **Feature Selection**: Select the top 5 features based on correlation with `Usefulness_score`.
+2. **Data Transformation**: Log-transform `Time_Span` to handle skewness.
+3. **Alternative Algorithm**: Use a random forest model, which handles non-linear relationships better.
+
+#### Recompute features to ensure variability
+
+```{r}
+utterances_train <- read.csv("dialogue_utterance_train.csv")
+usefulness_train <- read.csv("dialogue_usefulness_train.csv")
+utterances_train$Dialogue_ID <- as.character(utterances_train$Dialogue_ID)
+usefulness_train$Dialogue_ID <- as.character(usefulness_train$Dialogue_ID)
+
+features <- utterances_train %>%
+  group_by(Dialogue_ID) %>%
+  summarise(
+    Dialogue_Length = n(),
+    Student_Utterance_Ratio = sum(Interlocutor == "student") / n(),
+    Average_Word_Count = mean(str_count(Utterance_text, "\\w+"), na.rm = TRUE),
+    Question_Count = sum(str_count(Utterance_text, "\\?"), na.rm = TRUE),
+    Time_Span = as.numeric(difftime(max(Timestamp), min(Timestamp), units = "mins"))
+  )
+
+positive_words <- c("helpful", "useful", "great", "good", "excellent")
+negative_words <- c("useless", "bad", "poor", "unhelpful")
+features$Sentiment_Score <- utterances_train %>%
+  group_by(Dialogue_ID) %>%
+  summarise(Sentiment_Score = mean(
+    str_count(tolower(Utterance_text), paste(positive_words, collapse = "|")) -
+    str_count(tolower(Utterance_text), paste(negative_words, collapse = "|")),
+    na.rm = TRUE
+  )) %>% pull(Sentiment_Score)
+
+assignment_keywords <- c("assignment", "data", "code", "analysis", "model")
+features$Keyword_Presence <- utterances_train %>%
+  group_by(Dialogue_ID) %>%
+  summarise(Keyword_Presence = sum(str_detect(tolower(Utterance_text), paste(assignment_keywords, collapse = "|")))) %>%
+  pull(Keyword_Presence)
+
+data_train <- left_join(features, usefulness_train, by = "Dialogue_ID")
+data_train <- data_train %>% mutate_all(~ifelse(is.na(.), mean(., na.rm = TRUE), .))
+```
+
+#### Check for near-zero variance features
+
+```{r}
+nzv <- nearZeroVar(data_train[, c("Dialogue_Length", "Student_Utterance_Ratio", "Average_Word_Count",
+                                  "Question_Count", "Sentiment_Score", "Keyword_Presence", "Time_Span")])
+if(length(nzv) > 0) {
+  cat("Features with near-zero variance:", names(data_train)[nzv], "\n")
+  features_to_use <- setdiff(c("Dialogue_Length", "Student_Utterance_Ratio", "Average_Word_Count",
+                               "Question_Count", "Sentiment_Score", "Keyword_Presence", "Time_Span"), 
+                             names(data_train)[nzv])
+} else {
+  features_to_use <- c("Dialogue_Length", "Student_Utterance_Ratio", "Average_Word_Count",
+                       "Question_Count", "Sentiment_Score", "Keyword_Presence", "Time_Span")
+}
+```
+
+#### Log-transform Time_Span
+
+```{r}
+data_train$Time_Span_Log <- log1p(data_train$Time_Span)
+```
+
+#### Preprocess features, excluding zero-variance ones
+
+```{r}
+preprocess_params <- preProcess(data_train[, c(features_to_use, "Time_Span_Log")], 
+                                method = c("center", "scale"))
+data_train_scaled <- predict(preprocess_params, data_train)
+```
+
+#### Check Usefulness_score distribution and compute weights
+
+```{r}
+cat("Usefulness_score distribution:\n")
+score_dist <- table(data_train$Usefulness_score)
+print(score_dist)
+weights <- 1 / (score_dist[as.character(data_train$Usefulness_score)] / sum(score_dist))
+```
+
+#### Train random forest with tuning
+
+```{r}
+set.seed(123)
+ctrl <- trainControl(method = "cv", number = 5)
+rf_grid <- expand.grid(mtry = c(2, 3, 4, 5))
+model2 <- train(as.formula(paste("Usefulness_score ~", paste(c(features_to_use, "Time_Span_Log"), collapse = "+"))),
+                data = data_train_scaled,
+                method = "rf",
+                trControl = ctrl,
+                tuneGrid = rf_grid,
+                ntree = 1500,
+                weights = weights)
+
+# Validation set preprocessing
+utterances_val <- read.csv("dialogue_utterance_validation.csv")
+usefulness_val <- read.csv("dialogue_usefulness_validation.csv")
+utterances_val$Dialogue_ID <- as.character(utterances_val$Dialogue_ID)
+usefulness_val$Dialogue_ID <- as.character(usefulness_val$Dialogue_ID)
+
+features_val <- utterances_val %>%
+  group_by(Dialogue_ID) %>%
+  summarise(
+    Dialogue_Length = n(),
+    Student_Utterance_Ratio = sum(Interlocutor == "student") / n(),
+    Average_Word_Count = mean(str_count(Utterance_text, "\\w+"), na.rm = TRUE),
+    Question_Count = sum(str_count(Utterance_text, "\\?"), na.rm = TRUE),
+    Time_Span = as.numeric(difftime(max(Timestamp), min(Timestamp), units = "mins"))
+  )
+
+features_val$Sentiment_Score <- utterances_val %>%
+  group_by(Dialogue_ID) %>%
+  summarise(Sentiment_Score = mean(
+    str_count(tolower(Utterance_text), paste(positive_words, collapse = "|")) -
+    str_count(tolower(Utterance_text), paste(negative_words, collapse = "|")),
+    na.rm = TRUE
+  )) %>% pull(Sentiment_Score)
+
+features_val$Keyword_Presence <- utterances_val %>%
+  group_by(Dialogue_ID) %>%
+  summarise(Keyword_Presence = sum(str_detect(tolower(Utterance_text), paste(assignment_keywords, collapse = "|")))) %>%
+  pull(Keyword_Presence)
+
+data_val <- left_join(features_val, usefulness_val, by = "Dialogue_ID")
+data_val <- data_val %>% mutate_all(~ifelse(is.na(.), mean(., na.rm = TRUE), .))
+data_val$Time_Span_Log <- log1p(data_val$Time_Span)
+data_val_scaled <- predict(preprocess_params, data_val)
+```
+
+# Predict and evaluate the performance of the model
+
+```{r}
+predictions2 <- predict(model2, newdata = data_val_scaled)
+rmse_model2 <- sqrt(mean((predictions2 - data_val$Usefulness_score)^2))
+cat("Model 2 RMSE:", rmse_model2, "\n")
+```
+
+Model 2 is a tuned random forest regression model built to improve upon Model 1 (RMSE: 1.000556), using features like `Average_Word_Count`, `Question_Count`, `Sentiment_Score`, `Keyword_Presence`, and `Time_Span_Log` (excluding near-zero variance `Dialogue_Length` and `Student_Utterance_Ratio`). Trained on 228 dialogues with 5-fold cross-validation, `mtry` was tuned, and sample weights addressed the imbalanced `Usefulness_score` (10 ones, 32 twos, 120 fours, 66 fives, no threes). The model achieved an RMSE of 0.9665307 on the validation set, showing slight improvement. The repeated warning about five or fewer unique response values suggests `Usefulness_score`’s limited range (1, 2, 4, 5) may not suit regression, but the ordinal nature and small dataset (228 dialogues) justify its use, with random forest handling non-linearity effectively despite the constraint.
+
+#### Select dialogue 6090
+
+```{r}
+dialogue_id <- "6090"
+dialogue_data <- data_val %>% filter(Dialogue_ID == "6090")
+```
+
+#### Check if dialogue exists
+
+```{r}
+if(nrow(dialogue_data) == 0) {
+  stop("Dialogue_ID 6090 not found in validation set.")
+}
+```
+
+#### Extract dialogue data
+
+```{r}
+dialogue_text <- utterances_val %>%
+  filter(Dialogue_ID == "6090") %>%
+  dplyr::select("Utterance_text")
+```
+
+#### Apply preprocessing
+
+```{r}
+dialogue_data_scaled <- predict(preprocess_params, dialogue_data)
+```
+
+#### Predict usefulness
+
+```{r}
+pred_score <- predict(model2, newdata = dialogue_data_scaled)
+cat("Predicted Usefulness Score for Dialogue", dialogue_id, ":", pred_score, "\n")
+cat("Actual Usefulness Score:", dialogue_data$Usefulness_score, "\n")
+```
+
+#### Feature importance
+
+```{r}
+importance <- varImp(model2)
+cat("Dialogue Text:\n")
+print(dialogue_text)
+```
+
+Using the best-performing model (Model 2, random forest regression, RMSE: 0.9665307 from Questions 2 & 3), the predicted `Usefulness_score` for `Dialogue_ID = 6090` is 3.720244, while the groundtruth value is 4. The prediction is close, with an error of 0.279756, well within the model’s RMSE, indicating a successful prediction.
+
+Key features likely contributing to this accuracy include `Question_Count` (one question in the dialogue suggests engagement) and `Keyword_Presence` (terms like "assignment" and "code" indicate task relevance), which align with high-scoring dialogues (4–5) in the training data. `Sentiment_Score` may also play a role, with "helpful" reflecting positive sentiment. Feature importance is quantified using `caret::varImp`, which ranks features by their contribution to prediction accuracy across trees, with higher values indicating greater influence.
+
+If the prediction were not close, reasons might include limited training data (228 dialogues) causing the model to miss subtle patterns, or data imbalance (no score 3, few low scores) biasing it toward mid-to-high predictions. However, for `Dialogue_ID = 6090`, the model’s alignment with dominant high-score patterns ensures reliability.
+
+
+#### Let's predict `Usefulness_score` for the test set and save results.
+
+```{r}
+# Load test data
+utterances_test <- read.csv("dialogue_utterance_test.csv")
+usefulness_test <- read.csv("dialogue_usefulness_test.csv")
+utterances_test$Dialogue_ID <- as.character(utterances_test$Dialogue_ID)
+usefulness_test$Dialogue_ID <- as.character(usefulness_test$Dialogue_ID)
+
+# Feature engineering
+features_test <- utterances_test %>%
+  group_by(Dialogue_ID) %>%
+  summarise(
+    Dialogue_Length = n(),
+    Student_Utterance_Ratio = sum(Interlocutor == "student") / n(),
+    Average_Word_Count = mean(str_count(Utterance_text, "\\w+"), na.rm = TRUE),
+    Question_Count = sum(str_count(Utterance_text, "\\?"), na.rm = TRUE),
+    Time_Span = as.numeric(difftime(max(Timestamp), min(Timestamp), units = "mins"))
+  )
+
+positive_words <- c("helpful", "useful", "great", "good", "excellent")
+negative_words <- c("useless", "bad", "poor", "unhelpful")
+features_test$Sentiment_Score <- utterances_test %>%
+  group_by(Dialogue_ID) %>%
+  summarise(Sentiment_Score = mean(
+    str_count(tolower(Utterance_text), paste(positive_words, collapse = "|")) -
+    str_count(tolower(Utterance_text), paste(negative_words, collapse = "|")),
+    na.rm = TRUE
+  )) %>% pull(Sentiment_Score)
+
+assignment_keywords <- c("assignment", "data", "code", "analysis", "model")
+features_test$Keyword_Presence <- utterances_test %>%
+  group_by(Dialogue_ID) %>%
+  summarise(Keyword_Presence = sum(str_detect(tolower(Utterance_text), paste(assignment_keywords, collapse = "|")))) %>%
+  pull(Keyword_Presence)
+
+data_test <- left_join(features_test, usefulness_test, by = "Dialogue_ID")
+data_test <- data_test %>% mutate_all(~ifelse(is.na(.), mean(., na.rm = TRUE), .))
+data_test$Time_Span_Log <- log1p(data_test$Time_Span)
+
+# Apply preprocessing
+data_test_scaled <- predict(preprocess_params, data_test)
+
+# Predict
+predictions_test <- predict(model2, newdata = data_test_scaled)
+
+# Prepare submission
+submission <- data.frame(
+  Dialogue_ID = data_test$Dialogue_ID,
+  Usefulness_score = predictions_test
+)
+write.csv(submission, "Ramachandra_34815198_dialogue_usefulness_test.csv", row.names = FALSE)
+```
+
+We predict `Usefulness_score` for the test set using Model 2 (random forest regression, RMSE: 0.9944417). Features are engineered as in Question 1, with near-zero variance features (e.g., `Dialogue_Length`, `Student_Utterance_Ratio`) handled via `features_to_use`. `Time_Span` is log-transformed, and features are scaled using `preprocess_params`. Predictions are saved in a CSV with `Dialogue_ID` and `Usefulness_score`. Performance is expected to approximate the validation RMSE (0.9944417), though limited training data (228 dialogues) and imbalance (no threes, few twos) may affect low-score predictions.
